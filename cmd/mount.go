@@ -374,6 +374,7 @@ func getChunkConf(c *cli.Context, format *meta.Format) *chunk.Config {
 		Writeback:              c.Bool("writeback"),
 		WritebackThresholdSize: int(utils.ParseBytes(c, "writeback-threshold-size", 'B')),
 		Prefetch:               c.Int("prefetch"),
+		AdaptivePrefetch:       c.Bool("adaptive-prefetch"),
 		BufferSize:             utils.ParseBytes(c, "buffer-size", 'M'),
 		UploadLimit:            utils.ParseMbps(c, "upload-limit") * 1e6 / 8,
 		DownloadLimit:          utils.ParseMbps(c, "download-limit") * 1e6 / 8,

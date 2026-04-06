@@ -51,6 +51,13 @@ const (
 
 const readSessions = 2
 
+const (
+	adaptiveSequentialReadMin = 64 << 10
+	adaptiveForwardGapMax     = 128 << 10
+)
+
+var adaptivePrefetchDepths = []uint64{1, 2, 4, 8, 12}
+
 var readBufferUsed atomic.Int64
 
 type sstate uint8
@@ -279,6 +286,11 @@ type session struct {
 	total      uint64
 	readahead  uint64
 	atime      time.Time
+	// Keep the streaming detector conservative during media-player startup probes:
+	// probing the head and tail of an MP4 should not look like sustained playback.
+	lastReadOff     uint64
+	lastReadLen     uint64
+	sequentialReads uint8
 }
 
 type fileReader struct {
@@ -407,6 +419,9 @@ func (f *fileReader) guessSession(block *frange) int {
 		f.sessions[idx].lastOffset = block.off
 		f.sessions[idx].total = block.len
 		f.sessions[idx].readahead = 0
+		f.sessions[idx].lastReadOff = 0
+		f.sessions[idx].lastReadLen = 0
+		f.sessions[idx].sequentialReads = 0
 	} else {
 		if block.end() > f.sessions[idx].lastOffset {
 			f.sessions[idx].total += block.end() - f.sessions[idx].lastOffset
@@ -416,23 +431,105 @@ func (f *fileReader) guessSession(block *frange) int {
 	return idx
 }
 
+func adaptiveDepthForReads(reads uint8) uint64 {
+	switch {
+	case reads >= 5:
+		return adaptivePrefetchDepths[4]
+	case reads >= 4:
+		return adaptivePrefetchDepths[3]
+	case reads >= 3:
+		return adaptivePrefetchDepths[2]
+	case reads >= 2:
+		return adaptivePrefetchDepths[1]
+	default:
+		return adaptivePrefetchDepths[0]
+	}
+}
+
+func (f *fileReader) clampAdaptiveReadahead(target, used uint64) uint64 {
+	if f.r.blockSize == 0 || f.r.readAheadMax < f.r.blockSize {
+		return 0
+	}
+	target = min(target, f.r.readAheadMax)
+	target = target / f.r.blockSize * f.r.blockSize
+	for target >= f.r.blockSize && f.r.readAheadTotal <= used+target*2 {
+		target /= 2
+		target = target / f.r.blockSize * f.r.blockSize
+	}
+	if target > 0 && target < f.r.blockSize {
+		target = f.r.blockSize
+	}
+	return target
+}
+
+func (f *fileReader) updateAdaptiveReadahead(ses *session, block *frange, used uint64) uint64 {
+	base := uint64(0)
+	if f.r.blockSize <= f.r.readAheadMax && (block.off == 0 || ses.total > block.len || ses.readahead >= f.r.blockSize) {
+		base = f.r.blockSize
+	}
+	if base == 0 {
+		ses.sequentialReads = 0
+		return 0
+	}
+	if ses.lastReadLen == 0 {
+		return base
+	}
+
+	readSize := min(block.len, ses.lastReadLen)
+	minRead := min(uint64(adaptiveSequentialReadMin), max(f.r.blockSize/16, uint64(4<<10)))
+	gapMax := min(uint64(adaptiveForwardGapMax), max(f.r.blockSize/8, minRead))
+	prevEnd := ses.lastReadOff + ses.lastReadLen
+	adjacentForward := block.off >= prevEnd && block.off-prevEnd <= gapMax
+	discontinuity := block.off < prevEnd || block.off-prevEnd > max(gapMax, ses.readahead+f.r.blockSize)
+
+	switch {
+	case adjacentForward && readSize >= minRead:
+		if ses.sequentialReads < 255 {
+			ses.sequentialReads++
+		}
+	case discontinuity:
+		ses.sequentialReads = 0
+	default:
+		if ses.sequentialReads > 0 {
+			ses.sequentialReads--
+		}
+	}
+
+	return f.clampAdaptiveReadahead(adaptiveDepthForReads(ses.sequentialReads)*f.r.blockSize, used)
+}
+
 func (f *fileReader) checkReadahead(block *frange) int {
 	idx := f.guessSession(block)
 	ses := &f.sessions[idx]
 	seqdata := ses.total
 	readahead := ses.readahead
 	used := uint64(readBufferUsed.Load())
-	if readahead == 0 && f.r.blockSize <= f.r.readAheadMax && (block.off == 0 || seqdata > block.len) { // begin with read-ahead turned on
-		ses.readahead = f.r.blockSize
-	} else if readahead < f.r.readAheadMax && seqdata >= readahead && f.r.readAheadTotal > used+readahead*4 {
-		ses.readahead *= 2
-	} else if readahead >= f.r.blockSize && (f.r.readAheadTotal < used+readahead/2 || seqdata < readahead/4) {
-		ses.readahead /= 2
+	if f.r.adaptivePrefetch {
+		next := f.updateAdaptiveReadahead(ses, block, used)
+		if ses.readahead > 0 && next > ses.readahead {
+			f.r.adaptivePromotions.Add(1)
+		} else if ses.readahead > next {
+			f.r.adaptiveDemotions.Add(1)
+		}
+		ses.readahead = next
+	} else {
+		if readahead == 0 && f.r.blockSize <= f.r.readAheadMax && (block.off == 0 || seqdata > block.len) { // begin with read-ahead turned on
+			ses.readahead = f.r.blockSize
+		} else if readahead < f.r.readAheadMax && seqdata >= readahead && f.r.readAheadTotal > used+readahead*4 {
+			ses.readahead *= 2
+		} else if readahead >= f.r.blockSize && (f.r.readAheadTotal < used+readahead/2 || seqdata < readahead/4) {
+			ses.readahead /= 2
+		}
 	}
 	if ses.readahead >= f.r.blockSize {
 		ahead := frange{block.end(), ses.readahead}
+		if f.r.adaptivePrefetch {
+			f.r.adaptiveSpeculativeBytes.Add(ahead.len)
+		}
 		f.readAhead(&ahead)
 	}
+	ses.lastReadOff = block.off
+	ses.lastReadLen = block.len
 	if block.end() > ses.lastOffset {
 		ses.lastOffset = block.end()
 	}
@@ -695,15 +792,19 @@ func (f *fileReader) Close(ctx meta.Context) {
 
 type dataReader struct {
 	sync.Mutex
-	m              meta.Meta
-	store          chunk.ChunkStore
-	files          map[Ino]*fileReader
-	blockSize      uint64
-	bufferSize     int64
-	readAheadMax   uint64
-	readAheadTotal uint64
-	maxRequests    int
-	maxRetries     uint32
+	m                        meta.Meta
+	store                    chunk.ChunkStore
+	files                    map[Ino]*fileReader
+	blockSize                uint64
+	bufferSize               int64
+	readAheadMax             uint64
+	readAheadTotal           uint64
+	maxRequests              int
+	maxRetries               uint32
+	adaptivePrefetch         bool
+	adaptivePromotions       atomic.Uint64
+	adaptiveDemotions        atomic.Uint64
+	adaptiveSpeculativeBytes atomic.Uint64
 }
 
 func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader {
@@ -713,18 +814,55 @@ func NewDataReader(conf *Config, m meta.Meta, store chunk.ChunkStore) DataReader
 	}
 	readAheadMax := min(conf.Chunk.Readahead, readAheadTotal)
 	r := &dataReader{
-		m:              m,
-		store:          store,
-		files:          make(map[Ino]*fileReader),
-		blockSize:      uint64(conf.Chunk.BlockSize),
-		bufferSize:     int64(conf.Chunk.BufferSize),
-		readAheadTotal: uint64(readAheadTotal),
-		readAheadMax:   uint64(readAheadMax),
-		maxRequests:    readAheadMax/conf.Chunk.BlockSize*readSessions + 1,
-		maxRetries:     uint32(conf.Meta.Retries),
+		m:                m,
+		store:            store,
+		files:            make(map[Ino]*fileReader),
+		blockSize:        uint64(conf.Chunk.BlockSize),
+		bufferSize:       int64(conf.Chunk.BufferSize),
+		readAheadTotal:   uint64(readAheadTotal),
+		readAheadMax:     uint64(readAheadMax),
+		maxRequests:      readAheadMax/conf.Chunk.BlockSize*readSessions + 1,
+		maxRetries:       uint32(conf.Meta.Retries),
+		adaptivePrefetch: conf.Chunk.AdaptivePrefetch,
 	}
 	go r.checkReadBuffer()
 	return r
+}
+
+func (r *dataReader) adaptiveSessions() int {
+	if !r.adaptivePrefetch {
+		return 0
+	}
+	r.Lock()
+	defer r.Unlock()
+	var sessions int
+	for _, f := range r.files {
+		f.Lock()
+		for i := range f.sessions {
+			if f.sessions[i].readahead > r.blockSize {
+				sessions++
+			}
+		}
+		f.Unlock()
+	}
+	return sessions
+}
+
+func (r *dataReader) adaptiveDepthBlocks() int {
+	if !r.adaptivePrefetch || r.blockSize == 0 {
+		return 0
+	}
+	r.Lock()
+	defer r.Unlock()
+	var blocks int
+	for _, f := range r.files {
+		f.Lock()
+		for i := range f.sessions {
+			blocks += int(f.sessions[i].readahead / r.blockSize)
+		}
+		f.Unlock()
+	}
+	return blocks
 }
 
 func (r *dataReader) readBufferUsed() int64 {

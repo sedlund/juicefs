@@ -203,6 +203,10 @@ func dataCacheFlags() []cli.Flag {
 			Usage: "prefetch N blocks in parallel",
 		},
 		&cli.BoolFlag{
+			Name:  "adaptive-prefetch",
+			Usage: "adapt read-ahead depth per read session after sustained forward sequential reads",
+		},
+		&cli.BoolFlag{
 			Name:  "writeback",
 			Usage: "upload blocks in background",
 		},

@@ -557,6 +557,7 @@ type Config struct {
 	BufferSize             uint64
 	Readahead              int
 	Prefetch               int
+	AdaptivePrefetch       bool
 }
 
 func (c *Config) SelfCheck(uuid string) {

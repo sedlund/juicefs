@@ -1380,9 +1380,59 @@ func InitMemoryBufferMetrics(writer DataWriter, reader DataReader, registerer pr
 		}
 		return 0.0
 	})
+	adaptiveSessionsMetric := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "adaptive_readahead_sessions",
+		Help: "number of read sessions currently using adaptive multi-block readahead.",
+	}, func() float64 {
+		if dr, ok := reader.(*dataReader); ok {
+			return float64(dr.adaptiveSessions())
+		}
+		return 0.0
+	})
+	adaptiveDepthMetric := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "adaptive_readahead_depth_blocks",
+		Help: "sum of current adaptive readahead depth in blocks across active read sessions.",
+	}, func() float64 {
+		if dr, ok := reader.(*dataReader); ok {
+			return float64(dr.adaptiveDepthBlocks())
+		}
+		return 0.0
+	})
+	adaptivePromotionsMetric := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "adaptive_readahead_promotions_total",
+		Help: "number of times adaptive readahead increased a session's speculative depth.",
+	}, func() float64 {
+		if dr, ok := reader.(*dataReader); ok {
+			return float64(dr.adaptivePromotions.Load())
+		}
+		return 0.0
+	})
+	adaptiveDemotionsMetric := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "adaptive_readahead_demotions_total",
+		Help: "number of times adaptive readahead reduced a session's speculative depth.",
+	}, func() float64 {
+		if dr, ok := reader.(*dataReader); ok {
+			return float64(dr.adaptiveDemotions.Load())
+		}
+		return 0.0
+	})
+	adaptiveBytesMetric := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "adaptive_readahead_speculative_bytes_total",
+		Help: "bytes scheduled speculatively by adaptive readahead.",
+	}, func() float64 {
+		if dr, ok := reader.(*dataReader); ok {
+			return float64(dr.adaptiveSpeculativeBytes.Load())
+		}
+		return 0.0
+	})
 	_ = registerer.Register(usedBufferSize)
 	_ = registerer.Register(storeCacheSize)
 	_ = registerer.Register(readBufferMetric)
+	_ = registerer.Register(adaptiveSessionsMetric)
+	_ = registerer.Register(adaptiveDepthMetric)
+	_ = registerer.Register(adaptivePromotionsMetric)
+	_ = registerer.Register(adaptiveDemotionsMetric)
+	_ = registerer.Register(adaptiveBytesMetric)
 }
 
 func InitMetrics(registerer prometheus.Registerer) {
